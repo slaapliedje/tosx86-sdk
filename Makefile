@@ -24,7 +24,8 @@ CLANG_INC  := $(shell $(CC) -print-resource-dir)/include
 TARGET_i386 := --target=i686-elf -march=i386
 TARGET_x32  := --target=x86_64-unknown-linux-gnux32
 CFLAGS_COMMON := -nostdinc -isystem $(MINTLIB)/include -isystem $(GEMLIB) -isystem $(CLANG_INC) -D__MINT__ \
-	-fgnu89-inline -fno-pic -fno-stack-protector -O2 -w
+	-fgnu89-inline -fno-pic -fno-stack-protector -O2 -w \
+	-ffile-prefix-map=$(MINTLIB)=mintlib -ffile-prefix-map=$(GEMLIB)=gemlib
 
 MINTLIB_SRC := $(shell python3 tools/mintlib-srcs.py $(MINTLIB)) x86/x86sys.c x86/itoa.c
 GEMLIB_SRC  := $(shell python3 tools/makevar.py $(GEMLIB)/SRCFILES COBJS)
@@ -32,8 +33,11 @@ GENERATED   := $(MINTLIB)/include/features.h $(MINTLIB)/include/linker.h $(GEMLI
 
 all: i386 x32 headers
 
-$(MINTLIB)/include/features.h $(MINTLIB)/include/linker.h: $(MINTLIB)/include/features.h.in $(MINTLIB)/include/linker.h.in
-	$(MAKE) -s -C $(MINTLIB)/include features.h linker.h
+# one after the other: a parallel make must not run the two at once
+$(MINTLIB)/include/linker.h: $(MINTLIB)/include/linker.h.in $(MINTLIB)/include/features.h
+	$(MAKE) -s -C $(MINTLIB)/include linker.h
+$(MINTLIB)/include/features.h: $(MINTLIB)/include/features.h.in
+	$(MAKE) -s -C $(MINTLIB)/include features.h
 $(GEMLIB)/mt_gem.h: $(GEMLIB)/mt_gem.h.in $(GEMLIB)/VERSION
 	$(MAKE) -s -C $(GEMLIB) mt_gem.h
 
