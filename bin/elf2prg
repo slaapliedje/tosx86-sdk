@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""elf2prg.py IN.elf OUT.PRG -- an i386 or x32 ELF linked at 0 (lib/prg.ld,
+--emit-relocs) becomes a GEMDOS program for TOS/x86.
+
+The format is Atari's: a 28-byte big-endian header, text, data, (no symbols), then
+the fixup list: the first fixup offset as a big-endian long, then one byte per
+further fixup giving the distance to it (1 = move on 254 bytes without a fixup,
+0 = end). Each fixup adds the load address to the 32-bit (x86, little-endian)
+long there. Two differences from the 68000 format, both read by GEMDOS's
+TOS_X86 build: the magic is 0x6086 (0x6064 for x32, the long-mode build, so
+neither kernel runs the other's programs), and distances may be odd.
+"""
+import struct
+import sys
+
+P_MAGIC_I386, P_MAGIC_X32 = 0x6086, 0x6064
+EM_386, EM_X86_64 = 3, 62
+R_386_NONE, R_386_32, R_386_PC32, R_386_PLT32 = 0, 1, 2, 4
+R_X86_64_NONE, R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_32, R_X86_64_32S = 0, 2, 4, 10, 11
+SHT_PROGBITS, SHT_NOBITS, SHT_REL, SHT_RELA = 1, 8, 9, 4
+SHF_ALLOC = 2
+
+
+def die(msg):
+    sys.exit(f"elf2prg: {msg}")
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--global"]
+    # --global: the memory protection bits of the program flags (every
+    # process may use this program's memory)
+    flags = 0x10 if "--global" in sys.argv else 0
+    if len(args) != 2:
+        die("usage: elf2prg.py IN.elf OUT.PRG [--global]")
+    elf = open(args[0], "rb").read()
+    if elf[:4] != b"\x7fELF" or elf[4] != 1 or elf[5] != 1:
+        die("not a 32-bit little-endian ELF")
+    (e_type, e_machine, _, e_entry, _, e_shoff, _, _, _, _, e_shentsize, e_shnum,
+     e_shstrndx) = struct.unpack_from("<HHIIIIIHHHHHH", elf, 16)
+    if e_machine not in (EM_386, EM_X86_64):
+        die("not i386 or x32")
+    x32 = e_machine == EM_X86_64
+    if e_entry != 0:
+        die(f"entry point is {e_entry:#x}; _start must be at 0 (lib/prg.ld)")
+
+    secs = []
+    for i in range(e_shnum):
+        secs.append(struct.unpack_from("<IIIIIIIIII", elf, e_shoff + i * e_shentsize))
+    strtab = secs[e_shstrndx]
+    def name(s):
+        off = strtab[4] + s[0]
+        return elf[off:elf.index(b"\0", off)].decode()
+
+    # The loaded image: every allocated section, text first, bss last.
+    alloc = [(s[3], s) for s in secs if s[2] & SHF_ALLOC and s[5]]
+    alloc.sort()
+    image_end = 0
+    bss_start = None
+    image = bytearray()
+    for addr, s in alloc:
+        if s[1] == SHT_NOBITS:
+            if bss_start is None:
+                bss_start = addr
+            continue
+        if bss_start is not None:
+            die(f"section {name(s)} comes after .bss")
+        if addr < len(image):
+            die(f"section {name(s)} overlaps")
+        image += bytes(addr - len(image))
+        image += elf[s[4]:s[4] + s[5]]
+    bss_start = len(image) if bss_start is None else bss_start
+    bss_end = max([a + s[5] for a, s in alloc if s[1] == SHT_NOBITS], default=bss_start)
+    image += bytes(bss_start - len(image))       # alignment before .bss is data
+
+    data = [s for _, s in alloc if name(s) == ".data" or name(s).startswith(".data.")]
+    text_end = min([s[3] for s in data], default=len(image))
+    tsize, dsize, bsize = text_end, len(image) - text_end, bss_end - bss_start
+
+    # Fixups from the relocations --emit-relocs kept.
+    fixups = []
+    # i386 has REL, x32 RELA (the addend is already in the linked bytes).
+    want, size = (SHT_RELA, 12) if x32 else (SHT_REL, 8)
+    skip = (R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_NONE) if x32 else (R_386_PC32, R_386_PLT32, R_386_NONE)
+    absolute = (R_X86_64_32, R_X86_64_32S) if x32 else (R_386_32,)
+    for s in secs:
+        if s[1] in (SHT_REL, SHT_RELA) and s[1] != want:
+            die("REL relocations in an x32 ELF, or RELA in an i386 one")
+        if s[1] != want:
+            continue
+        target = secs[s[7]]
+        if not (target[2] & SHF_ALLOC):
+            continue                          # debug info
+        for off in range(s[4], s[4] + s[5], size):
+            r_offset, r_info = struct.unpack_from("<II", elf, off)
+            rtype = r_info & 0xff
+            if rtype in skip:
+                continue
+            if rtype not in absolute:
+                die(f"relocation type {rtype} at {r_offset:#x} in {name(target)} (compile with -fno-pic)")
+            if r_offset + 4 > len(image):
+                die(f"fixup at {r_offset:#x} is outside text and data")
+            fixups.append(r_offset)
+    fixups.sort()
+    for a, b in zip(fixups, fixups[1:]):
+        if b - a < 4:
+            die(f"overlapping fixups at {a:#x} and {b:#x}")
+
+    rel = bytearray()
+    if fixups:
+        rel += struct.pack(">I", fixups[0])
+        for a, b in zip(fixups, fixups[1:]):
+            d = b - a
+            while d > 255:                    # 1 = skip 254; leaves 2..255 to emit
+                rel.append(1)
+                d -= 254
+            rel.append(d)
+        rel.append(0)
+    else:
+        rel += struct.pack(">I", 0)
+
+    hdr = struct.pack(">HIIIIIIH", P_MAGIC_X32 if x32 else P_MAGIC_I386, tsize, dsize, bsize, 0, 0, flags, 0)
+    assert len(hdr) == 28
+    with open(args[1], "wb") as f:
+        f.write(hdr + image + rel)
+    print(f"{args[1]}: text {tsize} data {dsize} bss {bsize} fixups {len(fixups)}")
+
+
+main()

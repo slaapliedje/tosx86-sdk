@@ -1,0 +1,3 @@
+#!/bin/sh
+# programs are linked without symbols already
+exit 0

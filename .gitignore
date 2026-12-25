@@ -1,0 +1,4 @@
+build/
+mintlib/
+gemlib/
+__pycache__/

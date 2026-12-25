@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""The TOS/x86 compiler driver: clang and lld behind gcc's command line.
+
+    i386-tos-gcc -O2 -o HELLO.PRG hello.c -lgem     for the 32-bit system
+    x32-tos-gcc  -O2 -o HELLO.PRG hello.c -lgem     for the 64-bit one
+
+Compiling (-c, -S, -E) gives ordinary ELF objects; linking gives a program for
+TOS/x86. Extra options of its own:
+
+    --global      other programs may use this one's memory (the program flags)
+    --keep-elf    also leave OUTPUT.elf, with symbols, for a debugger
+
+68000 options (-m68000 ...) and -s are accepted and ignored, so that an Atari
+Makefile works with only its compiler prefix changed.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CPU = "x32" if os.path.basename(sys.argv[0]).startswith("x32") else "i386"
+LIB = os.path.join(HERE, "build", CPU)
+INC = os.path.join(HERE, "build", "include")
+CC = os.environ.get("TOS_CC", "clang")
+LD = os.environ.get("TOS_LD", "ld.lld")
+TARGET = {"i386": ["--target=i686-elf", "-march=i386"],
+          "x32": ["--target=x86_64-unknown-linux-gnux32"]}[CPU]
+WITH_VALUE = ("-o", "-I", "-D", "-U", "-L", "-l", "-include", "-isystem", "-iquote", "-idirafter",
+              "-x", "-MF", "-MT", "-MQ", "-Xlinker", "-Xclang", "-T")
+IGNORED = ("-s", "-mshort", "-msoft-float", "-mfastcall", "-mcrt=nix20", "-mcrt=clib2", "-pipe")
+
+
+def run(cmd):
+    r = subprocess.run(cmd)
+    if r.returncode:
+        sys.exit(r.returncode if r.returncode > 0 else 1)
+
+
+def main():
+    args, opts, files, libs, dirs, link = sys.argv[1:], [], [], [], [], []
+    out, mode, flags, keep = None, None, [], False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        value = None
+        if a in WITH_VALUE:
+            if i >= len(args):
+                sys.exit(f"tos-gcc: {a} needs a value")
+            value = args[i]
+            i += 1
+        if a == "-mshort":
+            sys.exit("tos-gcc: there is no 16-bit int on TOS/x86 (-mshort)")
+        if a == "-o":
+            out = value
+        elif a.startswith("-o") and len(a) > 2:
+            out = a[2:]
+        elif a in ("-c", "-S", "-E", "-M", "-MM"):
+            mode = a
+        elif a == "--global":
+            flags.append(a)
+        elif a == "--keep-elf":
+            keep = True
+        elif a in ("--version", "-v", "-dumpversion"):
+            print(f"{CPU}-tos-gcc (the TOS/x86 SDK)", flush=True)
+            sys.exit(subprocess.run([CC, "--version"]).returncode)
+        elif a == "-dumpmachine":
+            print(f"{CPU}-tos")
+            return
+        elif a in IGNORED or a.startswith(("-m68", "-m5", "-mcpu=", "-mtune=68")):
+            pass
+        elif a == "-l" or a.startswith("-l"):
+            libs.append(value if a == "-l" else a[2:])
+            files.append(None)                      # keeps its place among the objects
+        elif a == "-L" or a.startswith("-L"):
+            dirs.append(value if a == "-L" else a[2:])
+        elif a == "-Xlinker":
+            link.append(value)
+        elif a.startswith("-Wl,"):
+            link += [x for x in a[4:].split(",") if not x.startswith(("--stack", "--mprg-flags"))]
+        elif value is not None:
+            opts += [a, value]
+        elif a.startswith("-") and a != "-":
+            opts.append(a)
+        else:
+            files.append(a)
+
+    if not os.path.isdir(INC):
+        sys.exit(f"tos-gcc: build the libraries first: make -C {HERE}")
+    builtin = subprocess.run([CC, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
+    # GNU89 inlines and __MINT__ as mintlib's own compiler has them; mintlib before clang's headers
+    compile_ = [CC, *TARGET, "-nostdinc", *[o for o in opts], "-isystem", INC, "-isystem", builtin + "/include",
+                "-D__MINT__", "-D__TOS_X86__", "-fgnu89-inline", "-fno-pic", "-fno-stack-protector"]
+    if mode:
+        run(compile_ + [mode] + (["-o", out] if out else []) + [f for f in files if f])
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        objects, lib = [], iter(libs)
+        dirs = dirs + [LIB]
+        for n, f in enumerate(files):
+            if f is None:
+                name = next(lib)
+                if name in ("c", "m"):              # libc comes last by itself; it has no separate libm
+                    continue
+                found = [p for p in (os.path.join(d, f"lib{name}.a") for d in dirs) if os.path.exists(p)]
+                if not found:
+                    sys.exit(f"tos-gcc: cannot find -l{name}")
+                objects.append(found[0])
+            elif f.endswith((".o", ".a", ".O", ".A")):
+                objects.append(f)
+            else:
+                o = os.path.join(tmp, f"{n}.o")
+                run(compile_ + ["-c", "-o", o, f])
+                objects.append(o)
+        out = out or "A.PRG"
+        elf = out + ".elf" if keep else os.path.join(tmp, "program.elf")
+        rt = os.path.join(builtin, "lib", "i386-pc-linux-gnu", "libclang_rt.builtins.a")
+        rt32 = os.path.join(builtin, "lib", "linux", "libclang_rt.builtins-i386.a")
+        extra = [p for p in (rt, rt32) if os.path.exists(p)][:1] if CPU == "i386" else []
+        run([LD, "-m", "elf_i386" if CPU == "i386" else "elf32_x86_64", "-T", os.path.join(HERE, "lib", "prg.ld"),
+             "--emit-relocs", "-nostdlib", "-o", elf, *link, os.path.join(LIB, "crt0.o"), *objects,
+             os.path.join(LIB, "libc.a"), *extra])
+        run([sys.executable, os.path.join(HERE, "bin", "elf2prg"), elf, out, *flags])
+
+
+main()
